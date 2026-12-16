@@ -7,7 +7,9 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@500;600;700;800&family=Source+Sans+3:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://www.gstatic.com/firebasejs/13.5.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/13.5.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore-compat.js"></script>
 <style>
   :root{
     --bg:#f6f7f5; --surface:#ffffff; --surface-2:#eef1ee; --ink:#1b2320; --ink-muted:#5c6864;
@@ -179,10 +181,17 @@
 (function(){
   "use strict";
 
-  // ---------- Supabase config ----------
-  var SUPABASE_URL = "https://hwvwxvfdfsjcmzinvipy.supabase.co";
-  var SUPABASE_ANON_KEY = "sb_publishable_ptUFiY1lZgmw95pe7N_QvQ_A61XgQU6";
-  var supa = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  // ---------- Firebase config (chaves públicas; o acesso é controlado pelas regras do Firestore) ----------
+  firebase.initializeApp({
+    apiKey: "AIzaSyBO8N15VmdgDj-SVCYFvvd1JnDRPBWZyJQ",
+    authDomain: "ferias-ctic.firebaseapp.com",
+    projectId: "ferias-ctic",
+    storageBucket: "ferias-ctic.firebasestorage.app",
+    messagingSenderId: "617370923701",
+    appId: "1:617370923701:web:28f3fb06ff6287c9fa44fc"
+  });
+  var auth = firebase.auth();
+  var db = firebase.firestore();
 
   var TIPOS = {
     ferias:          {label:"Férias",            ink:"var(--accent-ink)"},
@@ -363,49 +372,83 @@
     return {excesso:excesso, conflito:conflito};
   }
 
-  // ---------- data access (Supabase) ----------
+  // ---------- data access (Firestore) ----------
+  var COLECOES = ["equipes", "colaboradores", "ferias"];
+
+  function mapear(snap){
+    var out = {};
+    snap.forEach(function(doc){ out[doc.id] = Object.assign({}, doc.data(), {id: doc.id}); });
+    return out;
+  }
+  function escolherEquipeInicial(){
+    if (state.viewEquipeId) return;
+    var ids = Object.keys(state.equipes);
+    if (ids.length) state.viewEquipeId = ids.sort(function(a,b){return (state.equipes[a].nome||"").localeCompare(state.equipes[b].nome);})[0];
+  }
   async function fetchAll(){
-    var [eq, co, fe] = await Promise.all([
-      supa.from("equipes").select("*"),
-      supa.from("colaboradores").select("*"),
-      supa.from("ferias").select("*")
-    ]);
-    state.equipes = {}; (eq.data||[]).forEach(function(r){ state.equipes[r.id] = r; });
-    state.colaboradores = {}; (co.data||[]).forEach(function(r){ state.colaboradores[r.id] = r; });
-    state.ferias = {}; (fe.data||[]).forEach(function(r){ state.ferias[r.id] = r; });
-    if (!state.viewEquipeId){
-      var ids = Object.keys(state.equipes);
-      if (ids.length) state.viewEquipeId = ids.sort(function(a,b){return (state.equipes[a].nome||"").localeCompare(state.equipes[b].nome);})[0];
-    }
+    var snaps = await Promise.all(COLECOES.map(function(c){ return db.collection(c).get(); }));
+    COLECOES.forEach(function(c, i){ state[c] = mapear(snaps[i]); });
+    escolherEquipeInicial();
   }
 
+  var unsubscribers = [];
   function wireRealtime(){
-    supa.channel("public:all-tables")
-      .on("postgres_changes", {event:"*", schema:"public", table:"equipes"}, applyChange("equipes"))
-      .on("postgres_changes", {event:"*", schema:"public", table:"colaboradores"}, applyChange("colaboradores"))
-      .on("postgres_changes", {event:"*", schema:"public", table:"ferias"}, applyChange("ferias"))
-      .subscribe();
+    unsubscribers = COLECOES.map(function(c){
+      return db.collection(c).onSnapshot(function(snap){
+        state[c] = mapear(snap);
+        if (document.getElementById("app")) renderApp();
+      }, function(err){ console.error(c, err); });
+    });
   }
-  function applyChange(coll){
-    return function(payload){
-      var store = state[coll];
-      if (payload.eventType === "DELETE"){ delete store[payload.old.id]; }
-      else { store[payload.new.id] = payload.new; }
-      render();
-    };
+  function unwireRealtime(){
+    unsubscribers.forEach(function(u){ u(); });
+    unsubscribers = [];
   }
 
-  function saveEquipe(id, data){ return supa.from("equipes").upsert(Object.assign({id:id}, data)); }
-  function saveColaborador(id, data){ return supa.from("colaboradores").upsert(Object.assign({id:id}, data)); }
-  // Update (não upsert) para edições de colaboradores já existentes: colaboradores tem
-  // colunas obrigatórias (nome, matrícula, equipe) que um upsert parcial deixaria de fora
-  // e faria a gravação falhar silenciosamente.
-  function updateColaborador(id, patch){ return supa.from("colaboradores").update(patch).eq("id", id); }
-  function updateEquipe(id, patch){ return supa.from("equipes").update(patch).eq("id", id); }
-  function addFerias(data){ return supa.from("ferias").insert(data); }
-  function deleteFerias(id){ return supa.from("ferias").delete().eq("id", id); }
-  function deleteColaborador(id){ return supa.from("colaboradores").delete().eq("id", id); }
-  function deleteEquipe(id){ return supa.from("equipes").delete().eq("id", id); }
+  // Mesmo formato de retorno usado pela tela: {error: null} ou {error: {message}}.
+  function resultado(promessa){
+    return promessa.then(function(){ return {error:null}; }, function(e){ console.error(e); return {error:e}; });
+  }
+  function falha(msg){ return Promise.resolve({error:{message:msg}}); }
+  function emailEmUso(email, ignorarId){
+    return !!email && Object.keys(state.colaboradores).some(function(oid){
+      return oid !== ignorarId && (state.colaboradores[oid].email||"").toLowerCase() === email.toLowerCase();
+    });
+  }
+  // /autorizados/{email} é o que as regras consultam para liberar o acesso.
+  function sincronizarAcesso(lote, id, emailAntigo, emailNovo){
+    var antigo = (emailAntigo||"").toLowerCase(), novo = (emailNovo||"").toLowerCase();
+    if (antigo && antigo !== novo) lote.delete(db.collection("autorizados").doc(antigo));
+    if (novo) lote.set(db.collection("autorizados").doc(novo), {colaborador_id: id});
+  }
+
+  function saveEquipe(id, data){ return resultado(db.collection("equipes").doc(id).set(data)); }
+  function updateEquipe(id, patch){ return resultado(db.collection("equipes").doc(id).update(patch)); }
+  function saveColaborador(id, data){
+    if (emailEmUso(data.email, id)) return falha("Esse e-mail já está em uso por outro colaborador.");
+    var lote = db.batch();
+    lote.set(db.collection("colaboradores").doc(id), data);
+    sincronizarAcesso(lote, id, (state.colaboradores[id]||{}).email, data.email);
+    return resultado(lote.commit());
+  }
+  function updateColaborador(id, patch){
+    var lote = db.batch();
+    lote.update(db.collection("colaboradores").doc(id), patch);
+    if ("email" in patch) sincronizarAcesso(lote, id, (state.colaboradores[id]||{}).email, patch.email);
+    return resultado(lote.commit());
+  }
+  function deleteColaborador(id){
+    if (feriasDoColaborador(id).length) return falha("Há lançamentos para este colaborador; remova-os antes.");
+    var lote = db.batch();
+    lote.delete(db.collection("colaboradores").doc(id));
+    sincronizarAcesso(lote, id, (state.colaboradores[id]||{}).email, null);
+    return resultado(lote.commit());
+  }
+  function deleteEquipe(id){ return resultado(db.collection("equipes").doc(id).delete()); }
+  function addFerias(data){
+    return resultado(db.collection("ferias").add(Object.assign({criado_em: new Date().toISOString()}, data)));
+  }
+  function deleteFerias(id){ return resultado(db.collection("ferias").doc(id).delete()); }
 
   // ---------- rendering ----------
   var shell = document.getElementById("shell");
@@ -434,11 +477,12 @@
       '<main id="app">'+bodyHtml+'</main>' +
       '<footer class="note">Acesso restrito a servidores e colaboradores da CTIC</footer>';
 
-    document.getElementById("btn-logout").addEventListener("click", function(){ supa.auth.signOut(); });
+    document.getElementById("btn-logout").addEventListener("click", function(){ auth.signOut(); });
     document.getElementById("tabs").addEventListener("click", function(e){
       var btn = e.target.closest("button[data-tab]");
       if (!btn) return;
       state.tab = btn.dataset.tab; state.incluirWarning = null;
+      Array.from(document.querySelectorAll("#tabs button")).forEach(function(b){ b.classList.toggle("active", b === btn); });
       renderApp();
     });
   }
@@ -455,7 +499,12 @@
         '</button>' +
       '</div></div>';
     document.getElementById("btn-login").addEventListener("click", function(){
-      supa.auth.signInWithOAuth({ provider: "google", options: { redirectTo: window.location.origin + window.location.pathname } });
+      var provider = new firebase.auth.GoogleAuthProvider();
+      provider.setCustomParameters({prompt: "select_account"});
+      auth.signInWithPopup(provider).catch(function(e){
+        console.error(e);
+        if (e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") alert("Não foi possível entrar: " + e.message);
+      });
     });
   }
 
@@ -827,8 +876,12 @@
         if (!nome || !mat) return;
         var id = mat.replace(/[^a-zA-Z0-9]/g,"") || ("colab-"+Date.now());
         var saldos = {}; saldos[String(thisYear)] = saldoInicial;
-        saveColaborador(id, {nome:nome, matricula:mat, email:email, equipe_id:equipeId, papel:papel, saldos:saldos}).then(refreshAndRender);
-        e.target.reset();
+        var form = e.target;
+        saveColaborador(id, {nome:nome, matricula:mat, email:email, equipe_id:equipeId, papel:papel, saldos:saldos}).then(function(res){
+          if (res.error){ alert(res.error.message); return; }
+          form.reset();
+          refreshAndRender();
+        });
       });
     }
 
@@ -852,7 +905,12 @@
     });
     app.querySelectorAll('[data-action="del-colab"]').forEach(function(btn){
       btn.addEventListener("click", function(){
-        if (btn.dataset.confirming){ deleteColaborador(btn.dataset.id).then(refreshAndRender); }
+        if (btn.dataset.confirming){
+          deleteColaborador(btn.dataset.id).then(function(res){
+            if (res.error){ mostrarStatusColab(btn, res.error.message, true); return; }
+            refreshAndRender();
+          });
+        }
         else { btn.dataset.confirming="1"; btn.textContent="Confirmar?"; setTimeout(function(){btn.dataset.confirming="";btn.textContent="Remover";},4000); }
       });
     });
@@ -864,7 +922,11 @@
         var equipeId = row.querySelector('[data-field="equipe"]').value;
         var papel = row.querySelector('[data-field="papel"]').value;
         var saldos = Object.assign({}, state.colaboradores[id].saldos);
-        row.querySelectorAll('[data-field="saldo"]').forEach(function(inp){ saldos[inp.dataset.year] = Number(inp.value)||0; });
+        // Campo em branco significa "sem saldo neste ano": não gravar 0, senão surgem anos novos a cada Salvar.
+        row.querySelectorAll('[data-field="saldo"]').forEach(function(inp){
+          if (inp.value.trim() === "") delete saldos[inp.dataset.year];
+          else saldos[inp.dataset.year] = Number(inp.value)||0;
+        });
 
         var emailLower = email ? email.toLowerCase() : null;
         var duplicado = emailLower && Object.keys(state.colaboradores).some(function(oid){
@@ -898,30 +960,28 @@
   }
 
   // ---------- boot / auth ----------
-  async function boot(){
-    var { data: { session } } = await supa.auth.getSession();
-    state.session = session;
-    await handleSessionChange();
-
-    supa.auth.onAuthStateChange(function(_event, session){
-      state.session = session;
+  function boot(){
+    auth.onAuthStateChanged(function(user){
+      unwireRealtime();
+      state.session = user ? {user: {email: user.email, user_metadata: {avatar_url: user.photoURL}}} : null;
       handleSessionChange();
     });
   }
 
-  var realtimeWired = false;
   async function handleSessionChange(){
     if (!state.session){ renderLoginGate(); return; }
     shell.innerHTML = '<div class="empty" style="padding-top:80px; text-align:center;">Carregando…</div>';
-    await fetchAll();
-    var email = (state.session.user.email || "").toLowerCase();
-    var authorized = Object.keys(state.colaboradores).some(function(id){
-      return (state.colaboradores[id].email||"").toLowerCase() === email;
-    });
-    if (!authorized){ renderUnauthorized(); return; }
-    if (!realtimeWired){ wireRealtime(); realtimeWired = true; }
+    try {
+      await fetchAll();
+    } catch (e) {
+      console.error(e);
+      if (e.code === "permission-denied"){ renderUnauthorized(); return; }
+      shell.innerHTML = '<div class="empty" style="padding-top:80px; text-align:center;">Não foi possível carregar os dados. Recarregue a página.</div>';
+      return;
+    }
     renderShellFrame("");
     renderApp();
+    wireRealtime();
   }
 
   boot();
