@@ -921,7 +921,11 @@
         var equipeId = row.querySelector('[data-field="equipe"]').value;
         var papel = row.querySelector('[data-field="papel"]').value;
         var saldos = Object.assign({}, state.colaboradores[id].saldos);
-        row.querySelectorAll('[data-field="saldo"]').forEach(function(inp){ saldos[inp.dataset.year] = Number(inp.value)||0; });
+        // Campo em branco significa "sem saldo neste ano": não gravar 0, senão surgem anos novos a cada Salvar.
+        row.querySelectorAll('[data-field="saldo"]').forEach(function(inp){
+          if (inp.value.trim() === "") delete saldos[inp.dataset.year];
+          else saldos[inp.dataset.year] = Number(inp.value)||0;
+        });
 
         var emailLower = email ? email.toLowerCase() : null;
         var duplicado = emailLower && Object.keys(state.colaboradores).some(function(oid){
